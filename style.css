@@ -1039,3 +1039,12 @@ body.fullscreen-verse-mode.show-exit-controls #fullscreen-btn {
     padding: 0.6rem 0.75rem;
   }
 }
+.role-option:hover {
+  border-color: #0071e3 !important;
+  background: rgba(0, 113, 227, 0.1) !important;
+}
+
+.role-option.selected {
+  border-color: #34c759 !important;
+  background: rgba(52, 199, 89, 0.15) !important;
+}

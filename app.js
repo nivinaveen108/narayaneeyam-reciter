@@ -6,6 +6,13 @@ import { onAuthStateChanged, signOut, signInAnonymously, signInWithPopup, Google
 
 // The native plugin for Google Sign-In
 //import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+
+const SATSANGA_SERVER_URL =
+  window.SATSANGA_SERVER_URL ||
+  (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
+    ? "http://localhost:3000"
+    : window.location.origin);
+
 let currentDashakamData = null;
 let currentShlokaIndex = 0;
 let currentScript = "devanagari";
@@ -17,11 +24,14 @@ let playbackMode = "continuous";
 let repeatTarget = 3;
 let currentLoopCount = 0;
 let isSeeking = false;
+let lastAutoAdvancedShlokaKey = null;
 let isLooping = false;
 let isDashakamLoading = false;
 let shlokaPlayTimer = null;
 let currentLoggedKey = null;
 let autoScrollEnabled = localStorage.getItem("narayaneeyam_autoscroll") !== "false"; // Default to true
+let isRemoteSyncing = false;
+let isUpdatingSpeedRemotely = false;
 
 // DOM Elements
 const audio = document.getElementById("audio-engine");
@@ -61,6 +71,413 @@ const padaRows = [
   document.getElementById("pada-3"),
 ];
 
+// Single Satsanga Socket state
+let satsangaSocket = null;
+window.satsangaSocket = null;
+let currentRoomState = null;
+let currentUser = null;
+let selectedRole = "chanter"; // Default role
+let isGurujiMuted = false;
+
+function getActiveSocket() {
+  return satsangaSocket || window.satsangaSocket || null;
+}
+
+function selectRole(role) {
+  selectedRole = role;
+  document.querySelectorAll('.role-option').forEach(el => {
+    el.classList.remove('selected');
+    el.style.borderColor = "#444";
+    el.style.background = "rgba(40, 40, 40, 0.4)";
+
+    if (el.getAttribute('data-role') === role) {
+      el.classList.add('selected');
+      el.style.borderColor = "#34c759";
+      el.style.background = "rgba(52, 199, 89, 0.15)";
+    }
+  });
+}
+
+// Call this when the user taps "Join Live Satsanga"
+function openSatsangaLobby() {
+  const modal = document.getElementById("satsanga-lobby-modal");
+  const nameContainer = document.getElementById("name-input-container");
+  const nameInput = document.getElementById("participant-name-input");
+
+  let loggedInUser = null;
+  if (typeof firebase !== 'undefined' && firebase.auth && firebase.auth().currentUser) {
+    loggedInUser = firebase.auth().currentUser;
+  } else if (window.currentUser) {
+    loggedInUser = window.currentUser;
+  }
+
+  if (loggedInUser && loggedInUser.displayName) {
+    const userData = {
+      name: loggedInUser.displayName,
+      role: selectedRole,
+      id: loggedInUser.uid || ("user_" + Math.random().toString(36).substr(2, 9))
+    };
+
+    console.log("[LOBBY] Logged-in user detected:", userData.name);
+    if (modal) modal.style.display = "none";
+    joinSatsangaRoom(userData);
+  } else {
+    console.log("[LOBBY] Anonymous user detected. Requesting display name.");
+    if (nameContainer) nameContainer.style.display = "flex";
+    if (nameInput) nameInput.value = "";
+    if (modal) modal.style.display = "flex";
+  }
+}
+
+function submitLobbyEntry() {
+  let userName;
+  let loggedInUser = (typeof firebase !== 'undefined' && firebase.auth && firebase.auth().currentUser) ? firebase.auth().currentUser : null;
+
+  if (loggedInUser && loggedInUser.displayName) {
+    userName = loggedInUser.displayName;
+  } else {
+    const nameInput = document.getElementById("participant-name-input");
+    userName = nameInput ? nameInput.value.trim() : "";
+    if (!userName) {
+      alert("Please enter a display name to join the satsanga.");
+      return;
+    }
+  }
+
+  const userData = {
+    name: userName,
+    role: selectedRole,
+    id: loggedInUser ? loggedInUser.uid : ("anon_" + Math.random().toString(36).substr(2, 9))
+  };
+
+  localStorage.setItem("satsang_user", JSON.stringify(userData));
+  const modal = document.getElementById("satsanga-lobby-modal");
+  if (modal) modal.style.display = "none";
+  joinSatsangaRoom(userData);
+}
+
+function bindTurnControls() {
+  const perTurnSelect = document.getElementById("shlokas-per-turn-select");
+  if (perTurnSelect && !perTurnSelect.dataset.bound) {
+    perTurnSelect.dataset.bound = "true";
+    perTurnSelect.addEventListener("change", (e) => {
+      const count = Math.max(1, Number(e.target.value) || 1);
+      const sock = getActiveSocket();
+      if (sock) {
+        console.log("[CLIENT] Emitting SET_SHLOKAS_PER_TURN:", count);
+        sock.emit("coord-action", {
+          type: "SET_SHLOKAS_PER_TURN",
+          count
+        });
+      }
+    });
+  }
+
+  const coordTurnToggle = document.getElementById("coord-turn-toggle");
+  if (coordTurnToggle && !coordTurnToggle.dataset.bound) {
+    coordTurnToggle.dataset.bound = "true";
+    coordTurnToggle.addEventListener("change", (e) => {
+      const sock = getActiveSocket();
+      if (sock) {
+        console.log("[CLIENT] Emitting SET_COORDINATOR_TURN:", e.target.checked);
+        sock.emit("coord-action", {
+          type: "SET_COORDINATOR_TURN",
+          include: e.target.checked
+        });
+      }
+    });
+  }
+}
+
+function updateQueueUI(roomState) {
+  bindTurnControls();
+
+  const listEl = document.getElementById("satsanga-queue-list");
+  if (!listEl) return;
+
+  const queue = Array.isArray(roomState.chanterQueue) ? roomState.chanterQueue : [];
+  const activeIndex = queue.length > 0
+    ? ((Number(roomState.activeChanterIndex || 0) % queue.length) + queue.length) % queue.length
+    : -1;
+
+  const perTurn = Math.max(1, Number(roomState.shlokasPerTurn) || 1);
+  const completedInTurn = Number(roomState.shlokasCompletedInTurn || 0);
+
+  if (queue.length === 0) {
+    listEl.innerHTML = `<li style="color: #888; font-style: italic; text-align: center; padding: 12px;">Waiting for participants to join queue...</li>`;
+  } else {
+    listEl.innerHTML = queue.map((chanter, idx) => {
+      const isCurrent = Boolean(roomState.isSessionStarted) && idx === activeIndex;
+      const roleLabel = chanter.role === "coordinator" ? " (Host)" : "";
+      const turnCountLabel = isCurrent && perTurn > 1 ? ` (${completedInTurn + 1}/${perTurn})` : "";
+
+      return `
+        <li style="display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-radius: 8px; background: ${isCurrent ? 'rgba(0, 113, 227, 0.2)' : 'rgba(20, 20, 20, 0.4)'}; border: 1px solid ${isCurrent ? '#0071e3' : 'rgba(255,255,255,0.05)'};">
+          <span style="font-weight: ${isCurrent ? 'bold' : 'normal'}; color: ${isCurrent ? '#fff' : '#ccc'};">
+            ${idx + 1}. ${chanter.name || chanter}${roleLabel}${turnCountLabel}
+          </span>
+          <span style="font-size: 0.75rem; padding: 4px 8px; border-radius: 6px; background: ${isCurrent ? '#34c759' : '#333'}; color: ${isCurrent ? '#fff' : '#888'};">
+            ${isCurrent ? 'Chanting Now' : 'Waiting'}
+          </span>
+        </li>
+      `;
+    }).join("");
+  }
+
+  const perTurnSelect = document.getElementById("shlokas-per-turn-select");
+  if (perTurnSelect && roomState.shlokasPerTurn !== undefined && document.activeElement !== perTurnSelect) {
+    perTurnSelect.value = String(roomState.shlokasPerTurn);
+  }
+
+  const coordTurnToggle = document.getElementById("coord-turn-toggle");
+  if (coordTurnToggle && roomState.includeCoordinatorInQueue !== undefined && document.activeElement !== coordTurnToggle) {
+    coordTurnToggle.checked = Boolean(roomState.includeCoordinatorInQueue);
+  }
+}
+
+function applyLiveSessionPermissions(role) {
+  const isCoordinator = (role === 'coordinator');
+
+  const coordPanel = document.getElementById("coordinator-panel");
+  if (coordPanel) {
+    coordPanel.style.display = isCoordinator ? "block" : "none";
+  }
+
+  const seekBarEl = document.getElementById("seek-bar");
+  if (seekBarEl) {
+    seekBarEl.disabled = !isCoordinator;
+    seekBarEl.style.opacity = isCoordinator ? "1" : "0.4";
+  }
+}
+
+function toggleGurujiMute() {
+  isGurujiMuted = !isGurujiMuted;
+  if (audio) {
+    audio.muted = isGurujiMuted;
+  }
+  const muteBtn = document.getElementById("guruji-mute-btn");
+  if (muteBtn) {
+    muteBtn.textContent = isGurujiMuted ? "Unmute Guruji" : "Mute Guruji";
+    muteBtn.style.background = isGurujiMuted ? "#ff3b30" : "#333";
+  }
+}
+window.toggleGurujiMute = toggleGurujiMute;
+
+function coordStartSession() {
+  const sock = getActiveSocket();
+  if (sock) {
+    sock.emit("coord-action", { type: "START_SESSION" });
+  }
+}
+window.coordStartSession = coordStartSession;
+
+function joinSatsangaRoom(userData) {
+  currentUser = userData;
+
+  if (satsangaSocket) {
+    satsangaSocket.disconnect();
+    satsangaSocket = null;
+    window.satsangaSocket = null;
+  }
+
+  if (typeof io !== "function") {
+    console.error("[SOCKET] Socket.io client library (io) is not loaded.");
+    return;
+  }
+
+  satsangaSocket = io(SATSANGA_SERVER_URL);
+  window.satsangaSocket = satsangaSocket;
+
+  satsangaSocket.emit("join-room", userData);
+
+  satsangaSocket.on("connect", () => {
+    console.log("[SOCKET] Connected to Satsanga server with ID:", satsangaSocket.id);
+    const statusEl = document.getElementById("room-connection-status");
+    const overlayEl = document.getElementById("satsanga-room-overlay");
+    if (statusEl) statusEl.textContent = "● Connected Live";
+    if (overlayEl) overlayEl.style.display = "block";
+    bindTurnControls();
+  });
+
+  satsangaSocket.on("sync-state", (roomState) => {
+    console.log("[SOCKET] Received live room state:", roomState);
+    currentRoomState = roomState;
+    updateQueueUI(roomState);
+
+    const localUser = currentUser || {};
+    applyLiveSessionPermissions(localUser.role);
+    evaluateChanterTurn(roomState, localUser);
+
+    isRemoteSyncing = true;
+
+    const targetDashakam = Number(roomState.currentDashakam || 1);
+    const targetVerse = Number(roomState.currentVerseIndex || 0);
+
+    if (currentDashakamData && targetDashakam !== currentDashakamData.dashakam) {
+      loadDashakam(targetDashakam, targetVerse).finally(() => {
+        isRemoteSyncing = false;
+      });
+      return;
+    }
+
+    if (targetVerse !== currentShlokaIndex) {
+      jumpToShloka(targetVerse);
+    }
+
+    isRemoteSyncing = false;
+
+    // --- Sync Playback Speed and Policy Across All Tabs ---
+    if (roomState.playbackRate !== undefined && audio) {
+      const targetSpeed = Number(roomState.playbackRate);
+
+      if (Math.abs(audio.playbackRate - targetSpeed) > 0.01) {
+        isUpdatingSpeedRemotely = true;
+        audio.playbackRate = targetSpeed;
+
+        if (speedSelect) {
+          let matched = false;
+          for (let option of speedSelect.options) {
+            if (Math.abs(parseFloat(option.value) - targetSpeed) < 0.01) {
+              speedSelect.value = option.value;
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            speedSelect.value = String(targetSpeed);
+          }
+        }
+
+        isUpdatingSpeedRemotely = false;
+        console.log(`[CLIENT] Successfully applied synced playback speed: ${targetSpeed}x (Current Audio Rate: ${audio.playbackRate})`);
+      }
+    }
+
+    if (roomState.resetSpeedOnTurnEnd !== undefined) {
+      const toggleEl = document.getElementById("speed-reset-toggle");
+      if (toggleEl) {
+        toggleEl.checked = Boolean(roomState.resetSpeedOnTurnEnd);
+      }
+    }
+
+    // --- Master Audio Timestamp & Session Start Synchronization ---
+    if (currentDashakamData && currentDashakamData.shlokas) {
+      const targetShloka = currentDashakamData.shlokas[targetVerse];
+      if (targetShloka && audio) {
+        if (Math.abs(audio.currentTime - targetShloka.start) > 0.8) {
+          isSeeking = true;
+          targetLockTime = targetShloka.start;
+          audio.currentTime = targetShloka.start;
+        }
+        if (roomState.isSessionStarted && localUser.role !== 'listener' && audio.paused) {
+          audio.play().catch(() => {});
+        }
+      }
+    }
+  });
+}
+
+function coordSkipVerse() {
+  const sock = getActiveSocket();
+  if (sock) {
+    console.log("[COORDINATOR] Manual verse skip requested.");
+    sock.emit("coord-action", { type: "SKIP_VERSE" });
+  }
+}
+
+function exitSatsangaRoom() {
+  const overlayEl = document.getElementById("satsanga-room-overlay");
+  if (overlayEl) overlayEl.style.display = "none";
+  stopActiveChanterMicrophone();
+  const sock = getActiveSocket();
+  if (sock) {
+    sock.disconnect();
+  }
+  satsangaSocket = null;
+  window.satsangaSocket = null;
+}
+
+let vadStream = null;
+let vadAnalyser = null;
+let vadInterval = null;
+
+function evaluateChanterTurn(roomState, localUser) {
+  if (!localUser || localUser.role === 'listener') {
+    stopActiveChanterMicrophone();
+    return;
+  }
+
+  const queue = Array.isArray(roomState.chanterQueue) ? roomState.chanterQueue : [];
+  if (!roomState.isSessionStarted || queue.length === 0) {
+    stopActiveChanterMicrophone();
+    return;
+  }
+
+  const activeIndex = ((Number(roomState.activeChanterIndex || 0) % queue.length) + queue.length) % queue.length;
+  const activeChanter = queue[activeIndex];
+  const isMyTurn = activeChanter && activeChanter.id === localUser.id;
+
+  if (isMyTurn) {
+    startActiveChanterMicrophone();
+  } else {
+    stopActiveChanterMicrophone();
+  }
+}
+
+async function startActiveChanterMicrophone() {
+  if (vadStream) return; // Already listening for my turn
+
+  console.log("[VAD] It is your turn to chant! Activating microphone...");
+  try {
+    vadStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioCtx.createMediaStreamSource(vadStream);
+    vadAnalyser = audioCtx.createAnalyser();
+    vadAnalyser.fftSize = 512;
+    source.connect(vadAnalyser);
+
+    let silentFrames = 0;
+    const bufferLength = vadAnalyser.frequencyBinCount;
+    const dataArray = new Uint8Array(bufferLength);
+    const silenceThreshold = 2;
+    const maxSilentFrames = 300;
+
+    vadInterval = setInterval(() => {
+      if (!vadAnalyser) return;
+      vadAnalyser.getByteFrequencyData(dataArray);
+
+      let sum = 0;
+      for (let i = 0; i < bufferLength; i++) {
+        sum += dataArray[i];
+      }
+      let average = sum / bufferLength;
+
+      if (average > silenceThreshold) {
+        silentFrames = 0;
+      } else {
+        silentFrames++;
+        if (silentFrames > maxSilentFrames) {
+          console.warn("[VAD] Silence timeout reached.");
+          stopActiveChanterMicrophone();
+        }
+      }
+    }, 33);
+  } catch (err) {
+    console.error("[VAD ERROR] Microphone access failed during turn:", err);
+  }
+}
+
+function stopActiveChanterMicrophone() {
+  if (vadInterval) {
+    clearInterval(vadInterval);
+    vadInterval = null;
+  }
+  if (vadStream) {
+    vadStream.getTracks().forEach(track => track.stop());
+    vadStream = null;
+    console.log("[VAD] Released microphone (turn ended or skipped).");
+  }
+}
 
 function startShlokaPlayTimer() {
   clearShlokaPlayTimer();
@@ -70,7 +487,7 @@ function startShlokaPlayTimer() {
   const shlokaNum = currentShlokaIndex + 1;
   const shlokaKey = `d${dashakamNum}_s${shlokaNum}`;
 
-  if (currentLoggedKey === shlokaKey) return; // Already logged this shloka session
+  if (currentLoggedKey === shlokaKey) return;
 
   shlokaPlayTimer = setTimeout(() => {
     if (audio && !audio.paused) {
@@ -78,7 +495,7 @@ function startShlokaPlayTimer() {
       currentLoggedKey = shlokaKey;
       console.log(`[LOGGED] Shloka played for 10s: ${shlokaKey}`);
     }
-  }, 10000); // 10,000 milliseconds = 10 seconds
+  }, 10000);
 }
 
 function clearShlokaPlayTimer() {
@@ -103,14 +520,13 @@ function trackVersePlay(dashakamNum, shlokaNum) {
     });
   }
 }
+
 function getOrCreateUserId() {
-  // Check if user saved a custom profile/login name
   const savedProfile = localStorage.getItem("narayaneeyam_user_profile");
   if (savedProfile) {
-    return savedProfile; // Returns their email/name (e.g., "user_john@gmail.com")
+    return savedProfile;
   }
 
-  // Otherwise, default to an anonymous generated ID
   let anonId = localStorage.getItem("narayaneeyam_anon_id");
   if (!anonId) {
     anonId = "anon_" + Math.random().toString(36).substring(2, 10);
@@ -118,6 +534,7 @@ function getOrCreateUserId() {
   }
   return anonId;
 }
+
 function updateProfileUI() {
   const userId = localStorage.getItem("narayaneeyam_user_profile");
   const clearBtn = document.getElementById("clear-history-btn");
@@ -173,11 +590,9 @@ function setupProfileModal() {
     googleBtn.onclick = async () => {
       try {
         const isNative = window.Capacitor && window.Capacitor.isNativePlatform();
-
         let userEmail = "";
 
         if (isNative) {
-          // --- NATIVE ANDROID APP (Capacitor Plugin) ---
           const authPlugin = window.Capacitor?.Plugins?.FirebaseAuthentication;
           if (!authPlugin) {
             throw new Error("FirebaseAuthentication plugin is not available on this platform.");
@@ -185,7 +600,6 @@ function setupProfileModal() {
           const result = await authPlugin.signInWithGoogle();
           userEmail = result.user?.email || "user@google.com";
         } else {
-          // --- WEB / VERCEL DEPLOYMENT (Firebase Web SDK Popup) ---
           const provider = new GoogleAuthProvider();
           const result = await signInWithPopup(auth, provider);
           userEmail = result.user?.email || "user@google.com";
@@ -253,6 +667,7 @@ function setupProfileModal() {
     };
   }
 }
+
 function checkInitialProfilePrompt() {
   try {
     const savedProfile = localStorage.getItem("narayaneeyam_user_profile");
@@ -270,6 +685,7 @@ function checkInitialProfilePrompt() {
     console.warn("Storage access restricted or unavailable:", err);
   }
 }
+
 async function logUsageToFirestore(dashakamNum, shlokaNum, actionType) {
   if (!auth.currentUser) return;
   try {
@@ -293,18 +709,16 @@ function highlightMahapraana(text, script = "devanagari") {
   const clean = String(text).normalize("NFC");
   const normScript = String(script).toLowerCase().trim();
 
-  // 1. Devanagari (Includes conjuncts like भ्रे, ध्र, थ्य, etc.)
   if (normScript === "devanagari" || /[\u0900-\u097F]/.test(clean)) {
     const aspirates = "[खघछझठढथधफभ]";
     const re = new RegExp(`(${aspirates}(?:[\\u094D][\\u0904-\\u0939]|[\\u0901-\\u0903\\u093A-\\u094F\\u0962\\u0963\\u093C])*)`, "g");
     return clean.replace(re, '<span class="mahapraana">$1</span>');
   }
 
-  // 2. Malayalam
   if (normScript === "malayalam" || /[\u0D00-\u0D7F]/.test(clean)) {
     const malPatterns = [
       "ര്‍ത്ഥ്യ", "ര്‍ത്ഥാ", "സ്വഛ", "ബ്ധെ", "സ്ഥി", "സ്ഫു", "ദ്ഘ", "ദ്ധ", "ണ്ഠ",
-      "ഛാ", "ഛ്", "ഛ്ച", "ഛ്ത", "സ്ഥ", "സ്ഫ", "ദ്ഭ", "ർഭ", "ബ്ധ", "ർഥ", "ഗ്ധ", "ന്ധ", "ഷ്ഠ",
+      "ഛാ", "ഛ്", "ഛ്ച", "ഛ്ത", "സ്ഥ", "ஸ்ഫ", "ദ്ഭ", "ർഭ", "ബ്ധ", "ർഥ", "ഗ്ധ", "ന്ധ", "ഷ്ഠ",
       "ഖ", "ഘ", "ഛ", "ഝ", "ഠ", "ഢ", "ഥ", "ധ", "ഫ", "ഭ"
     ].sort((a, b) => b.length - a.length);
 
@@ -312,7 +726,6 @@ function highlightMahapraana(text, script = "devanagari") {
     return clean.replace(re, '<span class="mahapraana">$1$2</span>');
   }
 
-  // 3. Tamil
   if (normScript === "tamil" || /[\u0B80-\u0BFF]/.test(clean)) {
     const tamPatterns = [
       "க²","கா²","கி²","கீ²","கு²","கூ²","கெ²","கே²","கை²","கொ²","கோ²","கௌ²",
@@ -325,16 +738,16 @@ function highlightMahapraana(text, script = "devanagari") {
       "த⁴","தா⁴","தி⁴","தீ⁴","து⁴","தூ⁴","தெ⁴","தே⁴","தை⁴","தொ⁴","தோ⁴","தௌ⁴",
       "ப²","பா²","பி²","பீ²","பு²","பூ²","பெ²","பே²","பை²","பொ²","போ²","பௌ²",
       "ப⁴","பா⁴","பி⁴","பீ⁴","பு⁴","பூ⁴","பெ⁴","பே⁴","பை⁴","பொ⁴","போ⁴","பௌ⁴",
-      "ஸ்த²","ஸ்தா²","ஸ்தി²","ஸ்தீ²","ஸ்து²","ஸ்தூ²","ஸ்தெ²","ஸ்தே²","ஸ்தை²","ஸ்தொ²","ஸ்தோ²","ஸ்தௌ²",
-      "ஸ்ப²","ஸ்பா²","ஸ்பി²","ஸ்பீ²","ஸ்பு²","ஸ்பூ²","ஸ்பெ²","ஸ்பே²","ஸ்பை²","ஸ்பொ²","ஸ்போ²","ஸ்பௌ²",
-      "த்ப²","த்பா²","த்பി²","த்பீ²","த்பு²","த்பூ²","த்பெ²","த்பே²","த்பை²","த்பொ²","த்போ²","த்பௌ²",
+      "ஸ்த²","ஸ்தா²","ஸ்தி²","ஸ்தீ²","ஸ்து²","ஸ்தூ²","ஸ்தெ²","ஸ்தே²","ஸ்தை²","ஸ்தொ²","ஸ்தோ²","ஸ்தௌ²",
+      "ஸ்ப²","ஸ்பா²","ஸ்பி²","ஸ்பீ²","ஸ்பு²","ஸ்பூ²","ஸ்பெ²","ஸ்பே²","ஸ்பை²","ஸ்பொ²","ஸ்போ²","ஸ்பௌ²",
+      "த்ப²","த்பா²","த்பி²","த்பீ²","த்பு²","த்பூ²","த்பெ²","த்பே²","த்பை²","த்பொ²","த்போ²","த்பௌ²",
       "த்க²","த்கா²","த்கி²","த்கீ²","த்கு²","த்கூ²","த்கெ²","த்கே²","த்கை²","த்கொ²","த்கோ²","த்கௌ²",
       "த்த²","த்தா²","த்தி²","த்தீ²","த்து²","த்தூ²","த்தெ²","த்தே²","த்தை²","த்தொ²","த்தோ²","த்தௌ²",
       "ண்ட²","ண்டா²","ண்டி²","ண்டீ²","ண்டு²","ண்டூ²","ண்டெ²","ண்டே²","ண்டை²","ண்டொ²","ண்டோ²","ண்டௌ²",
-      "சா²","ச்²","ஸ்வச²","ச்ச²","ச்த²","ச்தா²","ச்தി²","ச்தீ²","ச்து²","ச்தூ²","ச்தெ²","ச்தே²","ச்தை²","ச்தொ²","ச்தோ²","ச்தௌ²",
-      "ர்ப²","ர்பா²","ர்பി²","ர்பீ²","ர்பு²","ர்பூ²","ர்பெ²","ர்பே²","ர்பை²","ர்பொ²","ர்போ²","ர்பௌ²",
-      "ப்த²","ப்தா²","ப்தി²","ப்தீ²","ப்து²","ப்தூ²","ப்தெ²","ப்தே²","ப்தை²","ப்தொ²","ப்தோ²","ப்தௌ²",
-      "ர்த²","ர்தா²","ர்தി²","ர்தீ²","ர்து²","ர்தூ²","ர்தெ²","ர்தே²","ர்தை²","ர்தொ²","ர்தோ²","ர்தௌ²",
+      "சா²","ச்²","ஸ்வச²","ச்ச²","ச்த²","ச்தா²","ச்தி²","ச்தீ²","ச்து²","ச்தூ²","ச்தெ²","ச்தே²","ச்தை²","ச்தொ²","ச்தோ²","ச்தௌ²",
+      "ர்ப²","ர்பா²","ர்பி²","ர்பீ²","ர்பு²","ர்பூ²","ர்பெ²","ர்பே²","ர்பை²","ர்பொ²","ர்போ²","ர்பௌ²",
+      "ப்த²","ப்தா²","ப்தி²","ப்தீ²","ப்து²","ப்தூ²","ப்தெ²","ப்தே²","ப்தை²","ப்தொ²","ப்தோ²","ப்தௌ²",
+      "ர்த²","ர்தா²","ர்தி²","ர்தீ²","ர்து²","ர்தூ²","ர்தெ²","ர்தே²","ர்தை²","ர்தொ²","ர்தோ²","ர்தௌ²",
       "க்த²","க்தா²","க்தி²","க்தீ²","க்து²","க்தூ²","க்தெ²","க்தே²","க்தை²","க்தொ²","க்தோ²","க்தௌ²",
       "ந்த²","ந்தா²","ந்தி²","ந்தீ²","ந்து²","ந்தூ²","ந்தெ²","ந்தே²","ந்தை²","ந்தொ²","ந்தோ²","ந்தௌ²",
       "ர்த்திய²","ர்த்தியா²","ர்த்தா²","ஷ்ட²"
@@ -344,7 +757,6 @@ function highlightMahapraana(text, script = "devanagari") {
     return clean.replace(re, (m) => `<span class="mahapraana">${m}</span>`);
   }
 
-  // 4. IAST / Roman transliteration
   if (
     normScript === "iast" ||
     normScript === "english" ||
@@ -465,10 +877,9 @@ function highlightActivePada(time) {
     if (!row) return;
     const isActive = (idx === activeFound);
     const wasActive = row.classList.contains("active");
-    
+
     row.classList.toggle("active", isActive);
 
-    // Auto-scroll only if explicitly enabled by the user
     if (autoScrollEnabled && isActive && !wasActive) {
       row.scrollIntoView({
         behavior: "smooth",
@@ -480,32 +891,38 @@ function highlightActivePada(time) {
 
 let targetLockTime = null;
 
-
 function changeDashakamBy(delta, targetShlokaIndex = 0) {
+  if (isDashakamLoading || !currentDashakamData) return;
 
-  if (isDashakamLoading) {
-
-    return;
-  }
-  if (!currentDashakamData) {
-
-    return;
-  }
-  
   const current = currentDashakamData.dashakam;
   const target = Math.min(Math.max(current + delta, 1), 100);
 
-
   if (target !== current) {
     if (audio) {
-
       audio.pause();
     }
     loadDashakam(target, targetShlokaIndex);
-  } else {
-
   }
 }
+
+function isMyChanterTurn(roomState, localUser) {
+  if (!roomState || !Array.isArray(roomState.chanterQueue) || roomState.chanterQueue.length === 0) return false;
+  const queueLen = roomState.chanterQueue.length;
+  const activeIdx = ((Number(roomState.activeChanterIndex || 0) % queueLen) + queueLen) % queueLen;
+  const activeChanter = roomState.chanterQueue[activeIdx];
+  return activeChanter && localUser && activeChanter.id === localUser.id;
+}
+
+function toggleSpeedPolicy(checkbox) {
+  const sock = getActiveSocket();
+  if (sock) {
+    sock.emit("coord-action", {
+      type: "SET_SPEED_POLICY",
+      resetOnEnd: checkbox.checked
+    });
+  }
+}
+window.toggleSpeedPolicy = toggleSpeedPolicy;
 
 function setupEventListeners() {
   if (playBtn && audio) {
@@ -533,18 +950,15 @@ function setupEventListeners() {
       clearShlokaPlayTimer();
     });
 
-    audio.addEventListener("seeked", () => {
-    });
+    audio.addEventListener("seeked", () => {});
 
     audio.addEventListener("loadedmetadata", () => {
       if (durationTimeEl) durationTimeEl.textContent = formatTime(audio.duration);
       if (seekBar) seekBar.max = Math.floor(audio.duration);
     });
 
-    audio.addEventListener("canplaythrough", () => {
-    });
+    audio.addEventListener("canplaythrough", () => {});
 
-    // --- Added: Full Track Completion ---
     audio.addEventListener("ended", () => {
       recordRecitationCompleted();
       if (currentDashakamData && currentDashakamData.dashakam < 100) {
@@ -555,7 +969,7 @@ function setupEventListeners() {
     audio.addEventListener("timeupdate", () => {
       const cur = audio.currentTime;
       const shloka = currentDashakamData && currentDashakamData.shlokas[currentShlokaIndex];
-      
+
       if (!shloka) return;
 
       if (isSeeking) {
@@ -582,14 +996,13 @@ function setupEventListeners() {
           currentLoopCount++;
           if (currentLoopCount < repeatTarget) {
             isSeeking = true;
-            targetLockTime = shloka.start; // <-- FIXED: Set targetLockTime
+            targetLockTime = shloka.start;
             audio.currentTime = shloka.start;
             audio.play().catch(() => {});
           } else {
             currentLoopCount = 0;
             isLooping = false;
 
-            // --- Added: Loop Mode Chapter Completion ---
             if (currentDashakamData && currentDashakamData.shlokas && currentShlokaIndex === currentDashakamData.shlokas.length - 1) {
               recordRecitationCompleted();
             }
@@ -613,27 +1026,23 @@ function setupEventListeners() {
           currentLoopCount++;
 
           if (currentLoopCount < repeatTarget) {
-            // Repeat the current pada with proper seek protection
             isSeeking = true;
-            targetLockTime = pada.start; // <-- FIXED: Set targetLockTime so top guard waits for seek
+            targetLockTime = pada.start;
             audio.currentTime = pada.start;
             audio.play().catch(() => {});
           } else {
-            // Target reached! Reset count and advance to the next pada or shloka
             currentLoopCount = 0;
             isLooping = false;
 
             if (shloka.padas && selectedPadaIdx < shloka.padas.length - 1) {
-              // Move to the next pada in the same shloka
               const nextPadaIdx = selectedPadaIdx + 1;
               if (padaSelect) padaSelect.value = nextPadaIdx;
-              
+
               isSeeking = true;
-              targetLockTime = shloka.padas[nextPadaIdx].start; // <-- FIXED: Set targetLockTime for next pada
+              targetLockTime = shloka.padas[nextPadaIdx].start;
               audio.currentTime = shloka.padas[nextPadaIdx].start;
               audio.play().catch(() => {});
             } else {
-              // If it's the last pada of the shloka, move to the next shloka
               if (padaSelect) padaSelect.value = 0;
               jumpToShloka(currentShlokaIndex + 1);
             }
@@ -647,6 +1056,21 @@ function setupEventListeners() {
           } else {
             return;
           }
+        }
+
+        // During an active live Satsanga session, let the coordinator emit ADVANCE_VERSE
+        // once per verse when cur reaches shloka.end so server turn rotation drives sync.
+        const isLiveSession = Boolean(currentRoomState && currentRoomState.isSessionStarted);
+        if (isLiveSession && cur >= shloka.end) {
+          const verseKey = `${currentDashakamData.dashakam}_${currentShlokaIndex}`;
+          if (window._lastAutoAdvancedVerseKey !== verseKey) {
+            window._lastAutoAdvancedVerseKey = verseKey;
+            const sock = getActiveSocket();
+            if (sock && currentUser && currentUser.role === "coordinator") {
+              sock.emit("coord-action", { type: "ADVANCE_VERSE" });
+            }
+          }
+          return;
         }
 
         if (cur < shloka.start || cur >= shloka.end) {
@@ -675,12 +1099,11 @@ function setupEventListeners() {
       isSeeking = false;
       targetLockTime = null;
 
-      // Immediately find and switch to the correct shloka for this timestamp
       if (currentDashakamData && currentDashakamData.shlokas) {
         const foundIdx = currentDashakamData.shlokas.findIndex(
           (s) => targetTime >= s.start && targetTime < s.end
         );
-        
+
         if (foundIdx !== -1) {
           currentLoopCount = 0;
           if (foundIdx !== currentShlokaIndex) {
@@ -712,7 +1135,7 @@ function setupEventListeners() {
   if (prevDashakamBtn)   prevDashakamBtn.onclick   = (e) => { e.preventDefault(); console.log(`[UI_EVENT] -1 Dashakam clicked`); changeDashakamBy(-1); };
   if (nextDashakamBtn)   nextDashakamBtn.onclick   = (e) => { e.preventDefault(); console.log(`[UI_EVENT] +1 Dashakam clicked`); changeDashakamBy(1); };
   if (next10DashakamBtn) next10DashakamBtn.onclick = (e) => { e.preventDefault(); console.log(`[UI_EVENT] +10 Dashakam clicked`); changeDashakamBy(10); };
-  
+
   padaRows.forEach((row, idx) => {
     if (!row) return;
     row.onclick = () => {
@@ -746,7 +1169,23 @@ function setupEventListeners() {
 
   if (speedSelect && audio) {
     speedSelect.addEventListener("change", (e) => {
-      audio.playbackRate = parseFloat(e.target.value);
+      if (isUpdatingSpeedRemotely) return;
+
+      const newSpeed = parseFloat(e.target.value);
+      audio.playbackRate = newSpeed;
+
+      const localUser = currentUser || {};
+      const isHost = localUser.role === 'coordinator';
+      const isActChanter = isMyChanterTurn(currentRoomState, localUser);
+      const sock = getActiveSocket();
+
+      if (sock && (isHost || isActChanter)) {
+        console.log(`[CLIENT] Broadcasting playback speed: ${newSpeed}x`);
+        sock.emit("coord-action", {
+          type: "SET_PLAYBACK_SPEED",
+          speed: newSpeed
+        });
+      }
     });
   }
 
@@ -873,11 +1312,11 @@ function setupEventListeners() {
     if (e.target.closest && e.target.closest(".modal-overlay")) return;
 
     if (!document.body.classList.contains("fullscreen-verse-mode")) return;
-    const fullscreenBtn = document.getElementById("fullscreen-btn");
-    
-    if (e.target === fullscreenBtn || (fullscreenBtn && fullscreenBtn.contains(e.target))) {
+    const fsBtn = document.getElementById("fullscreen-btn");
+
+    if (e.target === fsBtn || (fsBtn && fsBtn.contains(e.target))) {
       document.body.classList.remove("fullscreen-verse-mode", "show-exit-controls");
-      if (fullscreenBtn) fullscreenBtn.textContent = "[ ]";
+      if (fsBtn) fsBtn.textContent = "[ ]";
       return;
     }
 
@@ -944,7 +1383,6 @@ function setupDashakamPicker(dashakamList) {
     });
   }
 
-  // Render the 10 Range Boxes (1-10, 11-20, etc.)
   rangeBoxesView.innerHTML = "";
   for (let i = 0; i < 10; i++) {
     const start = i * 10 + 1;
@@ -971,7 +1409,6 @@ function setupDashakamPicker(dashakamList) {
 
   openBtn.onclick = () => {
     modal.style.display = "flex";
-    // Always start by showing the range boxes view when opened
     showRangesView();
   };
 
@@ -1029,8 +1466,8 @@ async function init() {
   } catch (e) {}
 
   registerServiceWorker();
+  bindTurnControls();
 
-  // Track App Sessions for In-App Review
   try {
     const currentSessions = parseInt(localStorage.getItem("nr_app_sessions") || "0", 10);
     localStorage.setItem("nr_app_sessions", (currentSessions + 1).toString());
@@ -1041,12 +1478,12 @@ async function init() {
   initTheme();
   initTypography();
   setupProfileModal();
-  
+
   let authInitialized = false;
 
   onAuthStateChanged(auth, (user) => {
     const modal = document.getElementById("login-modal");
-    
+
     if (user) {
       localStorage.setItem("narayaneeyam_user_profile", user.email);
       if (modal) modal.style.display = "none";
@@ -1055,7 +1492,7 @@ async function init() {
         checkInitialProfilePrompt();
       }
     }
-    
+
     authInitialized = true;
     updateProfileUI();
   });
@@ -1065,10 +1502,8 @@ async function init() {
     if (!indexRes.ok) {
       throw new Error(`Failed to load dashakams_index.json (Status: ${indexRes.status})`);
     }
-    
-    const dashakamList = await indexRes.json();
 
-    // Initialize the new single-click modal grid picker
+    const dashakamList = await indexRes.json();
     setupDashakamPicker(dashakamList);
 
     if (shlokaSelect) {
@@ -1087,7 +1522,7 @@ async function init() {
       try {
         const p = JSON.parse(saved);
         await loadDashakam(p.dashakam, p.shlokaIndex);
-        
+
         if (p.playbackMode) {
           playbackMode = p.playbackMode;
           if (modeSelect) modeSelect.value = playbackMode;
@@ -1113,13 +1548,21 @@ async function init() {
     alert("Initialization Error: " + err.message);
   }
 }
-async function loadDashakam(number, targetShlokaIndex = 0) {
-  if (isDashakamLoading) {
-    return;
-  }
-  isDashakamLoading = true;
 
-  // --- Sync Range Selector with Current Dashakam ---
+async function loadDashakam(number, targetShlokaIndex = 0) {
+  if (isDashakamLoading) return;
+  isDashakamLoading = true;
+  window._lastAutoAdvancedVerseKey = null;
+
+  const sock = getActiveSocket();
+  if (!isRemoteSyncing && currentUser && currentUser.role === 'coordinator' && sock) {
+    sock.emit("coord-action", {
+      type: "SET_DASHAKAM",
+      dashakam: number,
+      shlokaIndex: targetShlokaIndex
+    });
+  }
+
   const targetRangeIdx = Math.floor((number - 1) / 10);
   const rangeSelect = document.getElementById("range-select");
   if (rangeSelect) {
@@ -1129,7 +1572,6 @@ async function loadDashakam(number, targetShlokaIndex = 0) {
     }
   }
 
-  // 1. Initialize audio source synchronously to preserve iOS gesture token
   if (audio) {
     audio.pause();
     if (playBtn) playBtn.textContent = "▶";
@@ -1138,13 +1580,17 @@ async function loadDashakam(number, targetShlokaIndex = 0) {
     audio.src = `https://raw.githubusercontent.com/nivinaveen108/narayaneeyam/main/audio/Narayaneeyam_D${audioPadded}.mp3`;
 
     if (speedSelect) {
-      audio.playbackRate = parseFloat(speedSelect.value);
+      const targetSpeed = (currentRoomState && currentRoomState.playbackRate !== undefined)
+        ? currentRoomState.playbackRate
+        : parseFloat(speedSelect.value || 1.0);
+
+      audio.playbackRate = Number(targetSpeed);
+      speedSelect.value = String(targetSpeed);
     }
   }
 
   try {
     const padded = String(number).padStart(2, "0");
-    // const jsonUrl = `./data/dashakam_${padded}.json`;
     const jsonUrl = `https://raw.githubusercontent.com/nivinaveen108/narayaneeyam-reciter/refs/heads/main/data/dashakam_${padded}.json`;
 
     const res = await fetch(jsonUrl);
@@ -1159,25 +1605,27 @@ async function loadDashakam(number, targetShlokaIndex = 0) {
     if (sanskritTitleEl) sanskritTitleEl.textContent = currentDashakamData.titleSanskrit || "";
     if (englishTitleEl) englishTitleEl.textContent = currentDashakamData.titleEnglish || "";
 
-    if (shlokaSelect && currentDashakamData.shlokas) {
-      shlokaSelect.innerHTML = currentDashakamData.shlokas
+    const shlokas = Array.isArray(currentDashakamData.shlokas) ? currentDashakamData.shlokas : [];
+    if (shlokaSelect && shlokas.length > 0) {
+      shlokaSelect.innerHTML = shlokas
         .map((s, idx) => `<option value="${idx}">Shloka ${s.shloka}</option>`)
         .join("");
     }
 
-    currentShlokaIndex = Math.min(targetShlokaIndex, currentDashakamData.shlokas.length - 1);
+    currentShlokaIndex = shlokas.length > 0
+      ? Math.min(Math.max(Number(targetShlokaIndex) || 0, 0), shlokas.length - 1)
+      : 0;
     currentLoopCount = 0;
     renderShloka();
-    
+
     trackVersePlay(number, currentShlokaIndex + 1);
     logUsageToFirestore(number, currentShlokaIndex + 1, "play");
-    
-    const targetShloka = currentDashakamData.shlokas[currentShlokaIndex];
 
-    // 2. Handle seek binding without re-assigning audio.src
+    const targetShloka = shlokas[currentShlokaIndex];
+
     if (audio && targetShloka) {
       targetLockTime = targetShloka.start;
-      
+
       let loadedFlag = false;
       const onReady = () => {
         if (loadedFlag) return;
@@ -1210,23 +1658,19 @@ async function loadDashakam(number, targetShlokaIndex = 0) {
     alert("Error loading Dashakam " + number + ": " + err.message);
   }
 }
+
 function jumpToShloka(index) {
+  currentLoggedKey = null;
+  clearShlokaPlayTimer();
+  window._lastAutoAdvancedVerseKey = null;
 
-currentLoggedKey = null;
-clearShlokaPlayTimer();
-
-  if (!currentDashakamData || !currentDashakamData.shlokas) {
-
-    return;
-  }
+  if (!currentDashakamData || !currentDashakamData.shlokas) return;
 
   if (index < 0) {
-
     if (currentDashakamData.dashakam > 1) changeDashakamBy(-1);
     return;
   }
   if (index >= currentDashakamData.shlokas.length) {
-
     if (currentDashakamData.dashakam < 100) changeDashakamBy(1);
     return;
   }
@@ -1235,12 +1679,7 @@ clearShlokaPlayTimer();
   currentLoopCount = 0;
 
   const targetShloka = currentDashakamData.shlokas[index];
-  if (!targetShloka) {
-
-    return;
-  }
-
-
+  if (!targetShloka) return;
 
   if (shlokaSelect) shlokaSelect.value = currentShlokaIndex;
   renderShloka();
@@ -1250,28 +1689,19 @@ clearShlokaPlayTimer();
     targetLockTime = targetShloka.start;
 
     const performSeekAndPlay = () => {
-
       audio.currentTime = targetShloka.start;
-      
       if (audio.paused) {
-
         audio.play().catch((err) => console.warn("[AUDIO_DEBUG] play() rejected:", err));
-      } else {
-
       }
-
       setTimeout(() => {
         isSeeking = false;
         targetLockTime = null;
-
       }, 400);
     };
-
 
     if (audio.readyState >= 1) {
       performSeekAndPlay();
     } else {
-
       audio.addEventListener("loadedmetadata", performSeekAndPlay, { once: true });
     }
   }
@@ -1375,9 +1805,8 @@ function initTypography() {
 
   setFontFamily(savedFont);
 
-  // --- Auto-Scroll Toggle Setup ---
   autoScrollEnabled = localStorage.getItem("narayaneeyam_autoscroll") !== "false";
-  
+
   if (autoScrollToggle) {
     autoScrollToggle.checked = autoScrollEnabled;
     autoScrollToggle.addEventListener("change", (e) => {
@@ -1420,19 +1849,15 @@ function registerServiceWorker() {
 }
 
 async function closeApp() {
-  // 1. Save progress first
   saveProgress();
 
-  // 2. Exit the app using Capacitor native API
   try {
     if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
       await window.Capacitor.Plugins.App.exitApp();
     } else {
       window.close();
     }
-  } catch (err) {
-
-  }
+  } catch (err) {}
 }
 
 async function preloadNextDashakam(currentNumber) {
@@ -1440,13 +1865,8 @@ async function preloadNextDashakam(currentNumber) {
   if (nextNum > 100) return;
 
   const padded = String(nextNum).padStart(2, "0");
-  // const jsonUrl = `./data/dashakam_${padded}.json`;
   const jsonUrl = `https://raw.githubusercontent.com/nivinaveen108/narayaneeyam-reciter/refs/heads/main/data/dashakam_${padded}.json`;
 
-  const audioPadded = String(nextNum).padStart(3, "0");
-  //const audioUrl = `https://filedn.com/l9IDdY852i6RpBJQvovl9tY/narayaneeyam-audio/Narayaneeyam_D${audioPadded}.mp3`;
-  const audioUrl = `https://raw.githubusercontent.com/nivinaveen108/narayaneeyam/main/audio/Narayaneeyam_D${audioPadded}.mp3`;
-  
   try {
     await fetch(jsonUrl).catch(() => {});
   } catch (e) {}
@@ -1540,6 +1960,7 @@ function saveProgress() {
     console.warn("LocalStorage write failed:", e);
   }
 }
+
 function exportAdjustments() {
   const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(localAdjustments, null, 2));
   const dlAnchor = document.createElement("a");
@@ -1547,10 +1968,9 @@ function exportAdjustments() {
   dlAnchor.setAttribute("download", "adjustments.json");
   dlAnchor.click();
 }
-// Rate App Logic via Capacitor Plugin
+
 async function triggerInAppReview() {
   try {
-    // Access Capacitor's global plugin registry
     const InAppReview = window.Capacitor?.Plugins?.InAppReview;
     if (InAppReview) {
       await InAppReview.requestReview();
@@ -1561,22 +1981,19 @@ async function triggerInAppReview() {
 }
 
 function checkAndPromptReview() {
-  const DAYS_COOLDOWN = 30; // Minimum 30 days between prompt attempts
-  const RECITATIONS_THRESHOLD = 8; // Prompt every 8 completed recitations/chapters
+  const DAYS_COOLDOWN = 30;
+  const RECITATIONS_THRESHOLD = 8;
 
   const now = Date.now();
   const lastPromptTime = parseInt(localStorage.getItem('nr_last_rating_prompt') || '0', 10);
   const recitationsDone = parseInt(localStorage.getItem('nr_recitations_completed') || '0', 10);
   const sessionsCount = parseInt(localStorage.getItem('nr_app_sessions') || '0', 10);
 
-  // Require at least 3 app opens first
   if (sessionsCount < 3) return;
 
-  // Check 30-day cooldown
   const daysSincePrompt = (now - lastPromptTime) / (1000 * 60 * 60 * 24);
   if (lastPromptTime > 0 && daysSincePrompt < DAYS_COOLDOWN) return;
 
-  // Check engagement threshold
   if (recitationsDone >= RECITATIONS_THRESHOLD) {
     triggerInAppReview();
     localStorage.setItem('nr_last_rating_prompt', now.toString());
@@ -1592,18 +2009,15 @@ function recordRecitationCompleted() {
 
 function setupKeyboardShortcuts() {
   window.addEventListener("keydown", (e) => {
-    // 1. Handle Escape key for Fullscreen Mode first
     if (e.key === "Escape" && document.body.classList.contains("fullscreen-verse-mode")) {
       document.body.classList.remove("fullscreen-verse-mode", "show-exit-controls");
-      const fullscreenBtn = document.getElementById("fullscreen-btn");
-      if (fullscreenBtn) fullscreenBtn.textContent = "[ ]";
-      return; // Exit early so it doesn't trigger other shortcuts
+      const fsBtn = document.getElementById("fullscreen-btn");
+      if (fsBtn) fsBtn.textContent = "[ ]";
+      return;
     }
 
-    // 2. Ignore shortcuts if the user is typing in an input or select field
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
 
-    // 3. Handle Play/Pause, Tuning, and Verse Navigation shortcuts
     if (e.code === "Space") {
       e.preventDefault();
       if (isTuneMode) {
@@ -1625,4 +2039,50 @@ function setupKeyboardShortcuts() {
   });
 }
 
+function advanceVerseAndTurn(reason = "ADVANCE_VERSE") {
+  const now = Date.now();
+  if (now - lastSkipTimestamp < 600) {
+    console.log(`[SERVER] Ignored duplicate ${reason} within 600ms.`);
+    return;
+  }
+  lastSkipTimestamp = now;
+
+  roomState.shlokasCompletedInTurn++;
+  roomState.currentVerseIndex++;
+
+  const currentMeta = dashakamIndex.find(d => d.number === Number(roomState.currentDashakam));
+  const maxShlokas = currentMeta ? currentMeta.shlokaCount : 10;
+
+  if (roomState.currentVerseIndex >= maxShlokas) {
+    if (Number(roomState.currentDashakam) < 100) {
+      roomState.currentDashakam = Number(roomState.currentDashakam) + 1;
+      roomState.currentVerseIndex = 0;
+    } else {
+      roomState.currentVerseIndex = maxShlokas - 1;
+    }
+  }
+
+  const queueLen = roomState.chanterQueue.length;
+  const perTurn = Math.max(1, Number(roomState.shlokasPerTurn) || 1);
+
+  if (queueLen > 0 && roomState.shlokasCompletedInTurn >= perTurn) {
+    roomState.shlokasCompletedInTurn = 0;
+    roomState.activeChanterIndex = (Number(roomState.activeChanterIndex) + 1) % queueLen;
+
+    if (roomState.resetSpeedOnTurnEnd) {
+      roomState.playbackRate = 1.0;
+      console.log(`[SERVER] Chanter turn ended. Playback speed reset to 1.0x`);
+    }
+  }
+
+  broadcastRoomState();
+}
+
 window.addEventListener("DOMContentLoaded", init);
+// Expose functions globally for HTML inline onclick handlers
+window.openSatsangaLobby = openSatsangaLobby;
+window.selectRole = selectRole;
+window.submitLobbyEntry = submitLobbyEntry;
+window.coordSkipVerse = coordSkipVerse;
+window.exitSatsangaRoom = exitSatsangaRoom;
+window.joinSatsangaRoom = joinSatsangaRoom;

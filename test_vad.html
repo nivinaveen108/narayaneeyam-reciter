@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>VAD & Microphone Test Sandbox</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #121212; color: #fff; padding: 2rem; text-align: center; }
+    .card { background: #1e1e1e; border: 1px solid #333; padding: 2rem; border-radius: 12px; max-width: 400px; margin: auto; }
+    button { background: #0071e3; color: white; border: none; padding: 10px 20px; font-size: 1rem; border-radius: 8px; cursor: pointer; margin-top: 1rem; }
+    button:hover { background: #0077ed; }
+    #meter-container { background: #333; border-radius: 6px; height: 24px; width: 100%; margin-top: 1.5rem; overflow: hidden; }
+    #meter-bar { height: 100%; width: 0%; background: #34c759; transition: width 0.05s ease; }
+    #status { margin-top: 1rem; font-weight: bold; font-size: 1.1rem; }
+  </style>
+</head>
+<body>
+
+  <div class="card">
+    <h2>Microphone & VAD Tester</h2>
+    <p>Click start, grant mic permission, and speak or stay silent to test thresholds.</p>
+    <button id="start-btn">Start Test</button>
+    
+    <div id="meter-container">
+      <div id="meter-bar"></div>
+    </div>
+    
+    <div id="status">Status: Idle</div>
+  </div>
+
+  <script>
+    let audioCtx, analyser, microphoneStream;
+    const startBtn = document.getElementById("start-btn");
+    const meterBar = document.getElementById("meter-bar");
+    const statusEl = document.getElementById("status");
+
+    startBtn.onclick = async () => {
+      try {
+        // 1. Request local microphone access
+        microphoneStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        
+        // 2. Setup Web Audio API Analyser
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const source = audioCtx.createMediaStreamSource(microphoneStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+
+        startBtn.style.display = "none";
+        statusEl.textContent = "Listening... Speak into mic.";
+        
+        runVADLoop();
+      } catch (err) {
+        alert("Microphone permission denied or error: " + err.message);
+      }
+    };
+
+    function runVADLoop() {
+      const bufferLength = analyser.frequencyBinCount;
+      const dataArray = new Uint8Array(bufferLength);
+      
+      let silentFrames = 0;
+      const silenceThreshold = 15; // Energy threshold
+      const maxSilentFramesBeforeTimeout = 90; // ~3 seconds at 30fps
+
+      function monitor() {
+        analyser.getByteFrequencyData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < bufferLength; i++) {
+          sum += dataArray[i];
+        }
+        let average = sum / bufferLength;
+
+        // Update visual volume meter width (scale 0 to 100)
+        let meterPercent = Math.min(100, (average / 100) * 100);
+        meterBar.style.width = meterPercent + "%";
+
+        if (average > silenceThreshold) {
+          statusEl.textContent = "🔊 Voice Detected!";
+          statusEl.style.color = "#34c759";
+          silentFrames = 0; // Reset silence counter
+        } else {
+          silentFrames++;
+          statusEl.textContent = `🤫 Silence detected... (${(silentFrames / 30).toFixed(1)}s)`;
+          statusEl.style.color = "#ff3b30";
+
+          // Trigger timeout event after 3 seconds of continuous silence
+          if (silentFrames > maxSilentFramesBeforeTimeout) {
+            statusEl.textContent = "⏰ 3-Second Silence Timeout Triggered!";
+            statusEl.style.color = "#ffcc00";
+            // Here is where you would call advanceToNextChanter() in your live app
+          }
+        }
+
+        requestAnimationFrame(monitor);
+      }
+      requestAnimationFrame(monitor);
+    }
+  </script>
+
+</body>
+</html>
